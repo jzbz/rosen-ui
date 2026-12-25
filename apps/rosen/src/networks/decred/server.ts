@@ -20,11 +20,15 @@ const identifierSchema = z
   .max(128)
   .regex(/^[0-9a-zA-Z._:-]+$/);
 const hexIdSchema = z.string().regex(/^[0-9a-fA-F]{64}$/);
+const MAX_UINT64 = 0xffffffffffffffffn;
 const amountValueSchema = z.union([
   z.bigint().nonnegative(),
   z.number().int().nonnegative(),
   z.string().min(1).max(64).regex(/^\d+$/),
 ]);
+const uint64AmountSchema = amountValueSchema.refine((v) => BigInt(v) <= MAX_UINT64, {
+  message: 'Fee exceeds 64-bit unsigned integer range',
+});
 
 export const calculateFee = toSafeAction(calculateFeeCore, {
   cache: 10 * 60 * 1000,
@@ -42,9 +46,9 @@ export const generateLockTx = toSafeAction(generateLockTxCore(getTokenMap), {
     z
       .object({
         amount: amountValueSchema,
-        bridgeFee: amountValueSchema,
+        bridgeFee: uint64AmountSchema,
         lockAddress: z.string().min(20).max(64),
-        networkFee: amountValueSchema,
+        networkFee: uint64AmountSchema,
         toAddress: z.string().min(1).max(256),
         toChain: networkSchema,
         token: z

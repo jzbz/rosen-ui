@@ -1,6 +1,6 @@
 import {
   addressToScript,
-  dcrToAtoms,
+  decodeAddress,
   MAX_DATA_CARRIER_SIZE,
   mainnet,
   NULL_BLOCK_HEIGHT,
@@ -28,6 +28,18 @@ export const DECRED_OUTPUT_SIZE = 36;
 export const DECRED_MIN_UTXO_ATOMS = 10_000n;
 export const DECRED_MIN_FEE_RATIO = 10;
 export const DECRED_CONFIRMATION_TARGET = 6;
+const MAX_UINT64 = 0xffffffffffffffffn;
+const DECRED_MAX_FEE_RATE = 1; // DCR/kB (100,000 atoms/byte safety ceiling)
+const DECRED_FETCH_TIMEOUT_MS = 15_000;
+const TXID_HEX_REGEX = /^[0-9a-f]{64}$/i;
+
+const toUint64Hex = (value: string, label: string): string => {
+  const parsed = BigInt(value);
+  if (parsed < 0n || parsed > MAX_UINT64) {
+    throw Error(`invalid ${label} [${value}]: must be an unsigned 64-bit integer`);
+  }
+  return parsed.toString(16).padStart(16, '0');
+};
 
 const bytesToHex = (bytes: Uint8Array): string =>
   Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -74,10 +86,10 @@ export const generateOpReturnData = async (
   const toChainHex = toChainCode.toString(16).padStart(2, '0');
 
   // parse bridgeFee
-  const bridgeFeeHex = BigInt(bridgeFee).toString(16).padStart(16, '0');
+  const bridgeFeeHex = toUint64Hex(bridgeFee, 'bridgeFee');
 
   // parse networkFee
-  const networkFeeHex = BigInt(networkFee).toString(16).padStart(16, '0');
+  const networkFeeHex = toUint64Hex(networkFee, 'networkFee');
 
   // parse toAddress
   const addressHex = encodeAddress(toChain, toAddress);
@@ -150,6 +162,13 @@ export const buildUnsignedLockTxHex = (params: BuildUnsignedLockTxParams): strin
     throw Error(`Lock amount must be positive, got [${params.amountAtoms}]`);
   }
 
+  const decodedLock = decodeAddress(params.lockAddress, mainnet);
+  if (decodedLock.kind !== 'pubkeyhash-ecdsa') {
+    throw Error(
+      `Decred lock address [${params.lockAddress}] must be a mainnet P2PKH (Ds...) address`,
+    );
+  }
+
   const opReturnPkScript = nullDataScript(opReturnBytes);
   const lockPkScript = addressToScript(params.lockAddress, mainnet);
 
@@ -161,11 +180,38 @@ export const buildUnsignedLockTxHex = (params: BuildUnsignedLockTxParams): strin
     if (!params.fromAddress) {
       throw Error('fromAddress is required when funding inputs from UTXOs');
     }
+    if (
+      params.feeRatio !== undefined &&
+      (typeof params.feeRatio !== 'number' ||
+        !Number.isFinite(params.feeRatio) ||
+        params.feeRatio < 0)
+    ) {
+      throw Error(`Invalid Decred fee ratio [${params.feeRatio}]`);
+    }
     const changePkScript = addressToScript(params.fromAddress, mainnet);
     const feeRatio = Math.max(params.feeRatio ?? DECRED_MIN_FEE_RATIO, DECRED_MIN_FEE_RATIO);
 
+    const seenOutpoints = new Set<string>();
     const eligibleUtxos = params.utxos
-      .filter((u) => typeof u.confirmations === 'number' && u.confirmations >= 2)
+      .filter((u) => {
+        if (
+          typeof u.confirmations !== 'number' ||
+          u.confirmations < 2 ||
+          u.valueAtoms <= 0n ||
+          typeof u.txId !== 'string' ||
+          !TXID_HEX_REGEX.test(u.txId) ||
+          !Number.isSafeInteger(u.index) ||
+          u.index < 0
+        ) {
+          return false;
+        }
+        const key = `${u.txId.toLowerCase()}.${u.index}`;
+        if (seenOutpoints.has(key)) {
+          return false;
+        }
+        seenOutpoints.add(key);
+        return true;
+      })
       .sort((a, b) => {
         if (b.valueAtoms !== a.valueAtoms) return b.valueAtoms > a.valueAtoms ? 1 : -1;
         if (a.txId !== b.txId) return a.txId.localeCompare(b.txId);
@@ -288,7 +334,9 @@ export const generateLockTx =
  */
 export const getHeight = async (): Promise<number> => {
   const baseUrl = getExplorerBaseUrl();
-  const response = await fetch(`${baseUrl}/api/block/best/height`);
+  const response = await fetch(`${baseUrl}/api/block/best/height`, {
+    signal: AbortSignal.timeout(DECRED_FETCH_TIMEOUT_MS),
+  });
   if (!response.ok) {
     throw Error(
       `Cannot fetch Decred height from explorer: ${response.status} ${response.statusText}`,
@@ -312,8 +360,11 @@ export const getHeight = async (): Promise<number> => {
  * @param address - Decred address
  */
 export const getAddressBalance = async (address: string): Promise<bigint> => {
+  decodeAddress(address, mainnet);
   const baseUrl = getExplorerBaseUrl();
-  const response = await fetch(`${baseUrl}/insight/api/addr/${address}/balance`);
+  const response = await fetch(`${baseUrl}/insight/api/addr/${address}/balance`, {
+    signal: AbortSignal.timeout(DECRED_FETCH_TIMEOUT_MS),
+  });
   if (!response.ok) {
     throw Error(
       `Cannot fetch Decred balance from explorer: ${response.status} ${response.statusText}`,
@@ -333,24 +384,35 @@ export const getFeeRatio = async (): Promise<number> => {
   const baseUrl = getExplorerBaseUrl();
   const response = await fetch(
     `${baseUrl}/insight/api/utils/estimatefee?nbBlocks=${DECRED_CONFIRMATION_TARGET}`,
+    {
+      signal: AbortSignal.timeout(DECRED_FETCH_TIMEOUT_MS),
+    },
   );
   if (!response.ok) {
     throw Error(
       `Cannot fetch Decred fee ratio from explorer: ${response.status} ${response.statusText}`,
     );
   }
-  const data = (await response.json()) as Record<string, number>;
-  const rateDcrPerKb = data[String(DECRED_CONFIRMATION_TARGET)] ?? Object.values(data)[0];
-  if (
-    typeof rateDcrPerKb !== 'number' ||
-    !Number.isFinite(rateDcrPerKb) ||
-    rateDcrPerKb <= 0 ||
-    rateDcrPerKb >= 1e8
-  ) {
+  const data = (await response.json()) as unknown;
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
     return DECRED_MIN_FEE_RATIO;
   }
-  const atomsPerKb = Number(dcrToAtoms(rateDcrPerKb.toFixed(8)));
-  return Math.max(atomsPerKb / 1000, DECRED_MIN_FEE_RATIO);
+  const record = data as Record<string, unknown>;
+  const key = String(DECRED_CONFIRMATION_TARGET);
+  const rateDcrPerKb = Object.hasOwn(record, key) ? record[key] : Object.values(record)[0];
+  if (typeof rateDcrPerKb !== 'number' || !Number.isFinite(rateDcrPerKb) || rateDcrPerKb <= 0) {
+    return DECRED_MIN_FEE_RATIO;
+  }
+  if (rateDcrPerKb > DECRED_MAX_FEE_RATE) {
+    throw Error(
+      `Decred fee rate [${rateDcrPerKb}] DCR/kB exceeds safety ceiling [${DECRED_MAX_FEE_RATE}] DCR/kB`,
+    );
+  }
+  const feePerByte = Math.round(rateDcrPerKb * 1e8) / 1000;
+  if (!Number.isFinite(feePerByte)) {
+    return DECRED_MIN_FEE_RATIO;
+  }
+  return Math.max(feePerByte, DECRED_MIN_FEE_RATIO);
 };
 
 export const calculateFee: CalculateFee = calculateFeeCreator(NETWORKS.decred.key, getHeight);

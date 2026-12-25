@@ -70,6 +70,14 @@ describe('Decred network utils', () => {
     expect(hex.slice(18, 34)).toEqual(50000n.toString(16).padStart(16, '0'));
     const addrLen = Number.parseInt(hex.slice(34, 36), 16);
     expect(hex.length).toEqual(36 + addrLen * 2);
+
+    // Negative or > uint64 fees must be rejected instead of corrupting OP_RETURN byte layout
+    await expect(
+      generateOpReturnData(NETWORKS.ergo.key, sampleErgoAddress, '-1', '100000'),
+    ).rejects.toThrow(/unsigned 64-bit integer/);
+    await expect(
+      generateOpReturnData(NETWORKS.ergo.key, sampleErgoAddress, '50000', (1n << 64n).toString()),
+    ).rejects.toThrow(/unsigned 64-bit integer/);
   });
 
   /**
@@ -139,6 +147,42 @@ describe('Decred network utils', () => {
     expect(tx.inputs[0].previousOutPoint.index).toEqual(1);
     expect(tx.outputs).toHaveLength(3);
     expect(tx.outputs[2].value).toBeGreaterThan(99_000_000n);
+
+    // Reject non-P2PKH lock address (e.g., P2SH Dc...), invalid feeRatio, and deduplicate duplicate UTXOs
+    expect(() =>
+      buildUnsignedLockTxHex({
+        lockAddress: 'DcaMoNSJCwS2TXzHkHMHzYB21vjLdhajMpt',
+        amountAtoms: 100_000_000n,
+        opReturnDataHex: opReturnHex,
+      }),
+    ).toThrow(/P2PKH/);
+
+    expect(() =>
+      buildUnsignedLockTxHex({
+        lockAddress: sampleLockAddress,
+        amountAtoms: 100_000_000n,
+        opReturnDataHex: opReturnHex,
+        fromAddress: sampleFromAddress,
+        utxos: [{ txId: '22'.repeat(32), index: 0, valueAtoms: 200_000_000n, confirmations: 2 }],
+        feeRatio: Number.NaN,
+      }),
+    ).toThrow(/Invalid Decred fee ratio/);
+
+    // Duplicate UTXOs must not double-count balance; zero/negative UTXOs are ignored
+    expect(() =>
+      buildUnsignedLockTxHex({
+        lockAddress: sampleLockAddress,
+        amountAtoms: 150_000_000n,
+        opReturnDataHex: opReturnHex,
+        fromAddress: sampleFromAddress,
+        utxos: [
+          { txId: '22'.repeat(32), index: 0, valueAtoms: 100_000_000n, confirmations: 2 },
+          { txId: '22'.repeat(32), index: 0, valueAtoms: 100_000_000n, confirmations: 2 },
+          { txId: '33'.repeat(32), index: 0, valueAtoms: 0n, confirmations: 2 },
+        ],
+        feeRatio: 10,
+      }),
+    ).toThrow(/Insufficient approved Decred UTXOs/);
   });
 
   /**
@@ -244,17 +288,32 @@ describe('Decred network utils', () => {
       .mockResolvedValueOnce(new Response('987654', { status: 200 }))
       .mockResolvedValueOnce(new Response('"500000000"', { status: 200 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ '6': 0.0001 }), { status: 200 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ '6': 0.00025 }), { status: 200 }));
+      .mockResolvedValueOnce(new Response(JSON.stringify({ '6': 0.00025 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ '6': 0.000100004 }), { status: 200 }))
+      .mockResolvedValueOnce(new Response('null', { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ '6': 2.5 }), { status: 200 }));
 
     expect(await getHeight()).toEqual(987654);
     expect(await getAddressBalance(sampleLockAddress)).toEqual(500_000_000n);
     expect(await getFeeRatio()).toEqual(DECRED_MIN_FEE_RATIO);
     expect(await getFeeRatio()).toEqual(25);
-    expect(fetchMock).toHaveBeenNthCalledWith(1, 'https://data.dcr.pw/api/block/best/height');
+    expect(await getFeeRatio()).toEqual(DECRED_MIN_FEE_RATIO);
+    expect(await getFeeRatio()).toEqual(DECRED_MIN_FEE_RATIO);
+    await expect(getFeeRatio()).rejects.toThrow(/safety ceiling/);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'https://data.dcr.pw/api/block/best/height',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
     expect(fetchMock).toHaveBeenNthCalledWith(
       2,
       `https://data.dcr.pw/insight/api/addr/${sampleLockAddress}/balance`,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
-    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expect(fetchMock).toHaveBeenCalledTimes(7);
+
+    // Invalid/traversal address must be rejected before issuing fetch
+    await expect(getAddressBalance('../best')).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(7);
   });
 });

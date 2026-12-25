@@ -68,6 +68,35 @@ describe('DecredExplorerDataAdapter', () => {
 
       expect(result).toEqual(expectedDecredNumericGetAddressAssetsResult);
     });
+
+    /**
+     * @target should reject invalid addresses and empty, negative, or malformed balance responses
+     * @scenario
+     * - pass traversal address and mock empty, negative, and non-numeric responses
+     * @expected
+     * - rejects invalid addresses without calling client.get, and rejects malformed responses
+     */
+    it<TestContext>('should reject invalid addresses and malformed or negative balance responses', async ({
+      adapter,
+    }) => {
+      await expect(adapter.getAddressAssets('../other')).rejects.toThrow(/Invalid Decred address/);
+      expect(mockClient.get).not.toHaveBeenCalled();
+
+      mockClient.get.mockResolvedValueOnce({ data: '' });
+      await expect(adapter.getAddressAssets('DsExampleLockAddress')).rejects.toThrow(
+        /Invalid Decred balance/,
+      );
+
+      mockClient.get.mockResolvedValueOnce({ data: -1 });
+      await expect(adapter.getAddressAssets('DsExampleLockAddress')).rejects.toThrow(
+        /Invalid Decred balance/,
+      );
+
+      mockClient.get.mockResolvedValueOnce({ data: 'not-a-number' });
+      await expect(adapter.getAddressAssets('DsExampleLockAddress')).rejects.toThrow(
+        /Invalid Decred balance/,
+      );
+    });
   });
 
   describe('getRawTotalSupply', () => {

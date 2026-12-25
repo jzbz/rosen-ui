@@ -6,6 +6,10 @@ import { NETWORKS } from '@rosen-ui/constants';
 import { AbstractDataAdapter } from './abstracts';
 import type { ChainAssetBalance } from './types';
 
+const DECRED_ADAPTER_TIMEOUT_MS = 15_000;
+const ADDRESS_SAFE_REGEX = /^[0-9A-Za-z]+$/;
+const DIGITS_REGEX = /^\d+$/;
+
 export class DecredExplorerDataAdapter extends AbstractDataAdapter {
   chain = NETWORKS.decred.key;
   protected client: Axios;
@@ -20,6 +24,7 @@ export class DecredExplorerDataAdapter extends AbstractDataAdapter {
 
     this.client = new Axios({
       baseURL: url,
+      timeout: DECRED_ADAPTER_TIMEOUT_MS,
       headers: { 'Content-Type': 'application/json' },
     });
   }
@@ -31,11 +36,32 @@ export class DecredExplorerDataAdapter extends AbstractDataAdapter {
    * @returns {Promise<ChainAssetBalance[]>} list of asset balances for the address
    */
   getAddressAssets = async (address: string): Promise<ChainAssetBalance[]> => {
-    const response = await this.client.get<number | string>(`/insight/api/addr/${address}/balance`);
+    if (typeof address !== 'string' || !ADDRESS_SAFE_REGEX.test(address)) {
+      throw new Error(`Invalid Decred address [${address}]`);
+    }
+    const response = await this.client.get<number | string>(
+      `/insight/api/addr/${encodeURIComponent(address)}/balance`,
+    );
+    const raw = response.data;
+    let balance: bigint;
+    if (typeof raw === 'number') {
+      if (!Number.isSafeInteger(raw) || raw < 0) {
+        throw new Error(`Invalid Decred balance response [${raw}]`);
+      }
+      balance = BigInt(raw);
+    } else if (typeof raw === 'string') {
+      const trimmed = raw.trim().replace(/^"|"$/g, '');
+      if (!DIGITS_REGEX.test(trimmed)) {
+        throw new Error(`Invalid Decred balance response [${raw}]`);
+      }
+      balance = BigInt(trimmed);
+    } else {
+      throw new Error(`Invalid Decred balance response [${String(raw)}]`);
+    }
     return [
       {
         assetId: NETWORKS.decred.nativeToken,
-        balance: BigInt(response.data),
+        balance,
       },
     ];
   };
